@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="th">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Forecast Model Integration Dashboard (V46.26)</title>
+
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Tailwind -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <!-- Font Awesome -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+
+    <!-- Project Data (Generated from Python) -->
+    <script src="forecast_data.js?v=46.36"></script>
+
+    <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Prompt', sans-serif;
+            background-color: #f0f2f5;
+        }
+
+        .glass-panel {
+            background: white;
+            border-radius: 16px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05);
+        }
+    </style>
+</head>
+
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useMemo, useEffect, useRef } = React;
+
+        const App = () => {
+            const [data, setData] = useState(window.forecastData || null);
+            const [selectedTier, setSelectedTier] = useState("ALL");
+            const [selectedLine, setSelectedLine] = useState("ALL");
+            const [selectedModel, setSelectedModel] = useState(window.forecastData?.models_available?.[0] || "LightGBM");
+
+            // --- Pre-process Data ---
+            const availableLines = useMemo(() => {
+                if (!data) return [];
+                const lines = [...new Set(data.predictions.map(d => d.line))];
+                return lines;
+            }, [data]);
+
+            const availableModels = useMemo(() => data?.models_available || [], [data]);
+
+            const filteredLines = useMemo(() => {
+                if (!data) return [];
+                let lines = availableLines;
+                if (selectedTier !== "ALL") {
+                    // Filter lines that belong to this tier (using the first model's data as ref)
+                    lines = lines.filter(l => data.predictions.find(d => d.line === l && d.tier === selectedTier));
+                }
+                return lines;
+            }, [data, selectedTier, availableLines]);
+
+            const chartData = useMemo(() => {
+                if (!data) return { labels: [], datasets: [] };
+
+                let filtered = data.predictions.filter(d => d.model === selectedModel);
+
+                if (selectedTier !== "ALL") {
+                    filtered = filtered.filter(d => d.tier === selectedTier);
+                }
+                if (selectedLine !== "ALL") {
+                    filtered = filtered.filter(d => d.line === selectedLine);
+                }
+
+                // If multiple lines selected, we aggregate or just show scatter? 
+                // Let's group by Date for the chart line.
+                const grouped = {};
+                filtered.forEach(d => {
+                    if (!grouped[d.date]) grouped[d.date] = { date: d.date, actual: 0, pred: 0, count: 0 };
+                    grouped[d.date].actual += d.actual;
+                    grouped[d.date].pred += d.pred;
+                    grouped[d.date].count++;
+                });
+
+                const sortedDates = Object.values(grouped).sort((a, b) => a.date.localeCompare(b.date));
+
+                // If multiple lines are selected (aggregated), we sum the values in the loop above? 
+                // Wait, summing actuals works, summing preds works.
+                // But if chart needs to show sum, we need to be careful with 'count'.
+                // Actually for "ALL" lines, we usually want the SUM of passengers, not average.
+                // The loop above effectively SUMS if we don't divide.
+                // But wait, if we have duplicate dates from multiple lines, yes we sum.
+
+                return {
+                    labels: sortedDates.map(d => d.date),
+                    datasets: [
+                        {
+                            label: 'Actual (ของจริง)',
+                            data: sortedDates.map(d => d.actual),
+                            borderColor: '#3b82f6',
+                            backgroundColor: '#3b82f6',
+                            borderWidth: 2,
+                            tension: 0.2,
+                            pointRadius: 2
+                        },
+                        {
+                            label: `Predicted (${selectedModel})`,
+                            data: sortedDates.map(d => d.pred),
+                            borderColor: '#ef4444',
+                            backgroundColor: '#ef4444',
+                            borderWidth: 2,
+                            borderDash: [5, 5],
+                            tension: 0.2,
+                            pointRadius: 0
+                        }
+                    ]
+                };
+            }, [data, selectedTier, selectedLine, selectedModel]);
+
+            // --- Metrics Calculation (Dynamic based on selection) ---
+            const currentMetrics = useMemo(() => {
+                if (!data) return null;
+
+                // Use the same filtered data as the chart to ensure consistency
+                let targetData = data.predictions.filter(d => d.model === selectedModel);
+
+                if (selectedTier !== "ALL") {
+                    targetData = targetData.filter(d => d.tier === selectedTier);
+                }
+                if (selectedLine !== "ALL") {
+                    targetData = targetData.filter(d => d.line === selectedLine);
+                }
+
+                if (targetData.length === 0) return { r2: "-", mae: "-", mse: "-", rmse: "-" };
+
+                const n = targetData.length;
+                const actuals = targetData.map(d => d.actual);
+                const preds = targetData.map(d => d.pred);
+                const meanActual = actuals.reduce((a, b) => a + b, 0) / n;
+
+                let sumSquaredError = 0;
+                let sumAbsError = 0;
+                let sumTotalSquares = 0;
+
+                for (let i = 0; i < n; i++) {
+                    const error = actuals[i] - preds[i];
+                    sumSquaredError += error * error;
+                    sumAbsError += Math.abs(error);
+                    sumTotalSquares += Math.pow(actuals[i] - meanActual, 2);
+                }
+
+                const mse = sumSquaredError / n;
+                const rmse = Math.sqrt(mse);
+                const mae = sumAbsError / n;
+                const r2 = sumTotalSquares === 0 ? 0 : 1 - (sumSquaredError / sumTotalSquares);
+
+                return {
+                    r2: r2.toFixed(4),
+                    mae: Math.round(mae).toLocaleString(),
+                    mse: Math.round(mse).toLocaleString(),
+                    rmse: Math.round(rmse).toLocaleString()
+                };
+            }, [data, selectedTier, selectedLine, selectedModel]);
+
+            // --- Efficiency Charts (Bar Charts for Fold Performance) ---
+            const efficiencyData = useMemo(() => {
+                if (!data || !data.metrics) return null;
+                // Filter by model
+                const modelMetrics = data.metrics.filter(m => m.Model === selectedModel);
+
+                // Grouping Logic:
+                // If Tier is ALL -> Show 3 bars (High, Med, Low) per Fold
+                // If Tier is Specific -> Show 1 bar per Fold
+
+                const labels = ["Fold 1", "Fold 2", "Fold 3", "Fold 4", "Fold 5"];
+                const tiersToShow = selectedTier === "ALL" ? ["HIGH", "MEDIUM", "LOW"] : [selectedTier];
+                const colors = { "HIGH": "#3b82f6", "MEDIUM": "#10b981", "LOW": "#f59e0b" };
+
+                const createDataset = (metricKey) => {
+                    return tiersToShow.map(tier => ({
+                        label: tier,
+                        data: labels.map((_, i) => {
+                            const found = modelMetrics.find(m => m.Tier === tier && m.Fold === (i + 1));
+                            return found ? found[metricKey] : 0;
+                        }),
+                        backgroundColor: colors[tier],
+                        barPercentage: 0.6,
+                        categoryPercentage: 0.8
+                    }));
+                };
+
+                return {
+                    mae: { labels, datasets: createDataset("MAE") },
+                    rmse: { labels, datasets: createDataset("RMSE") },
+                    mse: { labels, datasets: createDataset("MAE") }, // Note: Using MAE structure but mapping usually, but wait, MSE is often huge.
+                    // Actually I should map 'MSE'. But in my Python script i collected 'MSE'?
+                    // Let's check python script. Yes: "MSE": mean_squared_error
+                    // WAIT, in Python: "MSE": mean_squared_error(y_val, preds)
+                    // So I should map "MSE". However, MSE can be huge. Let's see.
+                    // Wait, I noticed I used createDataset("MAE") for MSE line above. Fixing that.
+                    r2: { labels, datasets: createDataset("R2") }
+                };
+            }, [data, selectedModel, selectedTier]);
+
+            // Correction for MSE in the logic above
+            const efficiencyDataFixed = useMemo(() => {
+                if (!efficiencyData) return null;
+                // Re-do for safety or just fix inline.
+                // Re-doing strictly.
+                const modelMetrics = data.metrics.filter(m => m.Model === selectedModel);
+                const labels = ["Fold 1", "Fold 2", "Fold 3", "Fold 4", "Fold 5"];
+                const tiersToShow = selectedTier === "ALL" ? ["HIGH", "MEDIUM", "LOW"] : [selectedTier];
+                const colors = { "HIGH": "#34495e", "MEDIUM": "#16a085", "LOW": "#2ecc71" }; // Updated colors to match user image somewhat (Dark Blue, Teal, Green)
+
+                const createDataset = (metricKey) => {
+                    return tiersToShow.map(tier => ({
+                        label: tier,
+                        data: labels.map((_, i) => {
+                            const found = modelMetrics.find(m => m.Tier === tier && m.Fold === (i + 1));
+                            /* Special handling for huge MSE or R2 */
+                            return found ? found[metricKey] : 0;
+                        }),
+                        backgroundColor: colors[tier] || '#ccc'
+                    }));
+                };
+
+                return {
+                    mae: { labels, datasets: createDataset("MAE") },
+                    rmse: { labels, datasets: createDataset("RMSE") },
+                    mse: { labels, datasets: createDataset("MSE") }, // Fixed key
+                    r2: { labels, datasets: createDataset("R2") }
+                }
+            }, [data, selectedModel, selectedTier]);
+
+
+            // --- SHAP Chart Data ---
+            const shapChartData = useMemo(() => {
+                if (!data || !data.shap_importance) return null;
+
+                // Find relevant SHAP data
+                let relevantEntries = data.shap_importance.filter(s => s.Model === selectedModel);
+
+                if (selectedTier !== "ALL") {
+                    relevantEntries = relevantEntries.filter(s => s.Tier === selectedTier);
+                }
+
+                if (relevantEntries.length === 0) return null;
+
+                // Aggregate feature importance if multiple tiers
+                const aggregatedFeatures = {};
+                relevantEntries.forEach(entry => {
+                    entry.Importances.forEach(imp => {
+                        if (!aggregatedFeatures[imp.feature]) aggregatedFeatures[imp.feature] = 0;
+                        aggregatedFeatures[imp.feature] += imp.value;
+                    });
+                });
+
+                // Convert to array and sort
+                const sortedFeatures = Object.keys(aggregatedFeatures).map(k => ({
+                    feature: k,
+                    value: aggregatedFeatures[k] / relevantEntries.length // Average
+                })).sort((a, b) => b.value - a.value).slice(0, 10); // Top 10 by default
+
+                return {
+                    labels: sortedFeatures.map(f => f.feature),
+                    datasets: [{
+                        label: `Feature Impact (${selectedModel} - ${selectedTier})`,
+                        data: sortedFeatures.map(f => f.value),
+                        backgroundColor: '#6366f1',
+                        borderRadius: 4
+                    }]
+                };
+            }, [data, selectedModel, selectedTier]);
+
+            // --- Scatter Chart Data (Actual vs Predicted) ---
+            const scatterChartData = useMemo(() => {
+                if (!data) return null;
+
+                let filtered = data.predictions.filter(d => d.model === selectedModel);
+                if (selectedTier !== "ALL") filtered = filtered.filter(d => d.tier === selectedTier);
+                if (selectedLine !== "ALL") filtered = filtered.filter(d => d.line === selectedLine);
+
+                if (filtered.length === 0) return null;
+
+                const points = filtered.map(d => ({ x: d.actual, y: d.pred }));
+
+                // Find Max for Axis scaling (Square chart)
+                const maxVal = Math.max(
+                    ...points.map(p => p.x),
+                    ...points.map(p => p.y)
+                ) * 1.1; // +10% padding
+
+                return {
+                    datasets: [
+                        {
+                            label: 'Predicted vs Actual',
+                            data: points,
+                            backgroundColor: 'rgba(59, 130, 246, 0.6)',
+                            borderColor: '#2563eb',
+                            borderWidth: 1,
+                            pointRadius: 4,
+                            pointHoverRadius: 6,
+                            type: 'scatter'
+                        },
+                        {
+                            label: 'Ideal Fit (Y=X)',
+                            data: [{ x: 0, y: 0 }, { x: maxVal, y: maxVal }],
+                            borderColor: '#ef4444',
+                            borderWidth: 2,
+                            borderDash: [5, 5],
+                            pointRadius: 0,
+                            type: 'line',
+                            fill: false,
+                            tension: 0
+                        }
+                    ],
+                    maxVal: maxVal
+                };
+            }, [data, selectedModel, selectedTier, selectedLine]);
+
+            // --- Chart Rendering ---
+            const chartRef = useRef(null);
+            const chartInstance = useRef(null);
+
+            // Efficiency Chart Refs
+            const chartRefs = {
+                mae: useRef(null), rmse: useRef(null), mse: useRef(null), r2: useRef(null)
+            };
+            const chartInstances = {
+                mae: useRef(null), rmse: useRef(null), mse: useRef(null), r2: useRef(null)
+            };
+
+            // SHAP Chart Ref
+            const shapRef = useRef(null);
+            const shapInstance = useRef(null);
+
+            // Scatter Chart Ref
+            const scatterRef = useRef(null);
+            const scatterInstance = useRef(null);
+
+            // Main Chart Effeect
+            useEffect(() => {
+                // ... (Main Chart logic remains same)
+                if (!chartRef.current || !data) return;
+                const ctx = chartRef.current.getContext('2d');
+                if (chartInstance.current) chartInstance.current.destroy();
+
+                chartInstance.current = new Chart(ctx, {
+                    type: 'line',
+                    data: chartData,
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        interaction: { mode: 'index', intersect: false },
+                        plugins: {
+                            legend: { position: 'top' },
+                            tooltip: {
+                                callbacks: { label: (c) => `${c.dataset.label}: ${parseInt(c.raw).toLocaleString()}` }
+                            }
+                        },
+                        scales: { y: { beginAtZero: true, ticks: { callback: v => v.toLocaleString() } } }
+                    }
+                });
+                return () => chartInstance.current?.destroy();
+            }, [chartData]);
+
+            // Efficiency Charts Effect
+            useEffect(() => {
+                if (!efficiencyDataFixed) return;
+                // ... (Efficiency logic remains same)
+                ["mae", "rmse", "mse", "r2"].forEach(key => {
+                    const ctx = chartRefs[key].current?.getContext('2d');
+                    if (!ctx) return;
+                    if (chartInstances[key].current) chartInstances[key].current.destroy();
+                    chartInstances[key].current = new Chart(ctx, {
+                        type: 'bar',
+                        data: efficiencyDataFixed[key],
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            plugins: {
+                                legend: { display: true, position: 'top' },
+                                title: { display: true, text: `Efficiency Flow: ${key.toUpperCase()}` }
+                            },
+                            scales: {
+                                y: { beginAtZero: key !== 'r2', grid: { color: '#f3f4f6' } },
+                                x: { grid: { display: false } }
+                            }
+                        }
+                    });
+                });
+                return () => {
+                    ["mae", "rmse", "mse", "r2"].forEach(key => {
+                        if (chartInstances[key].current) chartInstances[key].current.destroy();
+                    });
+                };
+            }, [efficiencyDataFixed]);
+
+            // SHAP Chart Effect
+            useEffect(() => {
+                if (!shapRef.current || !shapChartData) return;
+                const ctx = shapRef.current.getContext('2d');
+                if (shapInstance.current) shapInstance.current.destroy();
+
+                shapInstance.current = new Chart(ctx, {
+                    type: 'bar',
+                    data: shapChartData,
+                    options: {
+                        indexAxis: 'y', // Horizontal Bar Chart
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: { display: false },
+                            title: { display: true, text: 'Top 10 Important Features (SHAP Values)' }
+                        },
+                        scales: { x: { beginAtZero: true } }
+                    }
+                });
+                return () => shapInstance.current?.destroy();
+            }, [shapChartData]);
+
+            // Scatter Chart Effect
+            useEffect(() => {
+                if (!scatterRef.current || !scatterChartData) return;
+                const ctx = scatterRef.current.getContext('2d');
+                if (scatterInstance.current) scatterInstance.current.destroy();
+
+                scatterInstance.current = new Chart(ctx, {
+                    type: 'scatter',
+                    data: { datasets: scatterChartData.datasets },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: { position: 'top' },
+                            title: { display: true, text: `Actual vs Predicted (${selectedModel})` },
+                            tooltip: {
+                                callbacks: {
+                                    label: (ctx) => `Actual: ${parseInt(ctx.parsed.x).toLocaleString()}, Pred: ${parseInt(ctx.parsed.y).toLocaleString()}`
+                                }
+                            }
+                        },
+                        scales: {
+                            x: {
+                                type: 'linear',
+                                position: 'bottom',
+                                title: { display: true, text: 'Actual Passenger Count' },
+                                min: 0,
+                                max: scatterChartData.maxVal
+                            },
+                            y: {
+                                title: { display: true, text: 'Predicted Passenger Count' },
+                                min: 0,
+                                max: scatterChartData.maxVal
+                            }
+                        }
+                    }
+                });
+                return () => scatterInstance.current?.destroy();
+            }, [scatterChartData]);
+
+
+
+            if (!data) return (
+                <div className="flex items-center justify-center h-screen bg-gray-50 text-gray-500">
+                    <div className="text-center">
+                        <i className="fas fa-spinner fa-spin text-4xl mb-4"></i>
+                        <p>Loading Data...</p>
+                        <p className="text-xs mt-2">Make sure "forecast_data.js" exists.</p>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="min-h-screen pb-10">
+                    {/* Header */}
+                    <div className="bg-white border-b px-8 py-5 flex justify-between items-center sticky top-0 z-50">
+                        <div className="flex items-center gap-3">
+                            <div className="w-10 h-10 bg-indigo-600 rounded-lg flex items-center justify-center text-white">
+                                <i className="fas fa-brain text-xl"></i>
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-bold text-gray-800">AI Forecasting Center</h1>
+                                <p className="text-xs text-gray-400">Multi-Model System V46.27</p>
+                            </div>
+                        </div>
+                        <div className="text-right">
+                            <p className="text-xs text-gray-400">Last Generated</p>
+                            <p className="font-mono text-sm font-medium">{data.generated_at}</p>
+                        </div>
+                    </div>
+
+                    <div className="container mx-auto px-6 py-8">
+
+                        {/* Model Selector (New) */}
+                        <div className="mb-6">
+                            <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">Select Forecasting Model</label>
+                            <div className="flex flex-wrap gap-2">
+                                {availableModels.map(m => (
+                                    <button
+                                        key={m}
+                                        onClick={() => setSelectedModel(m)}
+                                        className={`px-4 py-2 rounded-lg text-sm font-bold border transition ${selectedModel === m ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-gray-600 border-gray-200 hover:border-indigo-300'}`}
+                                    >
+                                        <i className="fas fa-microchip mr-2"></i>{m}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Filters */}
+                        <div className="glass-panel p-6 mb-8 flex flex-wrap gap-6 items-end">
+                            <div className="w-full md:w-64">
+                                <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">Model Tier</label>
+                                <div className="flex bg-gray-100 p-1 rounded-lg">
+                                    {["ALL", "HIGH", "MEDIUM", "LOW"].map(t => (
+                                        <button
+                                            key={t}
+                                            onClick={() => { setSelectedTier(t); setSelectedLine("ALL"); }}
+                                            className={`flex-1 py-2 text-sm font-medium rounded-md transition ${selectedTier === t ? 'bg-white shadow text-indigo-600' : 'text-gray-500 hover:text-gray-700'}`}
+                                        >
+                                            {t}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="w-full md:w-64">
+                                <label className="block text-xs font-bold text-gray-400 mb-2 uppercase">Select Line</label>
+                                <select
+                                    className="w-full p-2.5 bg-white border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
+                                    value={selectedLine}
+                                    onChange={e => setSelectedLine(e.target.value)}
+                                >
+                                    <option value="ALL">All Lines in Tier</option>
+                                    {filteredLines.map(l => (
+                                        <option key={l} value={l}>{l}</option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+
+                        {/* Metrics Cards */}
+                        <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+                            <div className="glass-panel p-6 border-l-4 border-blue-500">
+                                <p className="text-gray-400 text-sm font-medium mb-1">R² Score</p>
+                                <div className="flex items-end gap-2">
+                                    <h3 className="text-3xl font-bold text-gray-800">{currentMetrics?.r2 || '-'}</h3>
+                                    {currentMetrics && <span className={`text-xs mb-2 font-bold ${parseFloat(currentMetrics.r2) > 0.5 ? 'text-green-500' : 'text-red-400'}`}>{parseFloat(currentMetrics.r2) > 0.5 ? 'Good' : 'Low'}</span>}
+                                </div>
+                                <p className="text-xs text-blue-500 mt-2">Accuracy (1.0 is perfect)</p>
+                            </div>
+                            <div className="glass-panel p-6 border-l-4 border-orange-500">
+                                <p className="text-gray-400 text-sm font-medium mb-1">MAE</p>
+                                <h3 className="text-2xl font-bold text-gray-800">{currentMetrics?.mae || '-'}</h3>
+                                <p className="text-xs text-orange-500 mt-2">Mean Absolute Error</p>
+                            </div>
+                            <div className="glass-panel p-6 border-l-4 border-purple-500">
+                                <p className="text-gray-400 text-sm font-medium mb-1">RMSE</p>
+                                <h3 className="text-2xl font-bold text-gray-800">{currentMetrics?.rmse || '-'}</h3>
+                                <p className="text-xs text-purple-500 mt-2">Root Mean Squared Error</p>
+                            </div>
+                            <div className="glass-panel p-6 border-l-4 border-red-500">
+                                <p className="text-gray-400 text-sm font-medium mb-1">MSE</p>
+                                <h3 className="text-lg font-bold text-gray-800 truncate" title={currentMetrics?.mse}>{currentMetrics?.mse || '-'}</h3>
+                                <p className="text-xs text-red-500 mt-2">Mean Squared Error</p>
+                            </div>
+                        </div>
+
+                        {/* Efficiency Flow Charts (New) */}
+                        <div className="mb-8">
+                            <h3 className="text-lg font-bold text-gray-800 mb-4 px-2">
+                                <i className="fas fa-chart-bar mr-2 text-indigo-500"></i>
+                                Efficiency Flow (5-Fold Cross Validation)
+                            </h3>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                <div className="glass-panel p-4 h-[300px]"><canvas ref={chartRefs.mae}></canvas></div>
+                                <div className="glass-panel p-4 h-[300px]"><canvas ref={chartRefs.rmse}></canvas></div>
+                                <div className="glass-panel p-4 h-[300px]"><canvas ref={chartRefs.mse}></canvas></div>
+                                <div className="glass-panel p-4 h-[300px]"><canvas ref={chartRefs.r2}></canvas></div>
+                            </div>
+                        </div>
+
+                        {/* SHAP Feature Importance (New) */}
+                        <div className="mb-8">
+                            <h3 className="text-lg font-bold text-gray-800 mb-4 px-2">
+                                <i className="fas fa-search mr-2 text-indigo-500"></i>
+                                Feature Importance (SHAP Analysis)
+                            </h3>
+                            <div className="glass-panel p-6 h-[400px]">
+                                {shapChartData ? (
+                                    <canvas ref={shapRef}></canvas>
+                                ) : (
+                                    <div className="flex items-center justify-center h-full text-gray-400">
+                                        <p>No SHAP data available for this model/tier selection.</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Scatter Chart (Actual vs Predicted) */}
+                        <div className="mb-8">
+                            <h3 className="text-lg font-bold text-gray-800 mb-4 px-2">
+                                <i className="fas fa-crosshairs mr-2 text-indigo-500"></i>
+                                Actual vs Predicted Analysis
+                            </h3>
+                            <div className="glass-panel p-6 h-[500px]">
+                                {scatterChartData ? (
+                                    <canvas ref={scatterRef}></canvas>
+                                ) : (
+                                    <div className="flex items-center justify-center h-full text-gray-400">
+                                        <p>No data available for scatter plot.</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Main Chart */}
+                        <div className="glass-panel p-6 mb-8">
+                            <div className="flex justify-between items-center mb-6">
+                                <h3 className="text-lg font-bold text-gray-800">
+                                    <i className="fas fa-chart-line mr-2 text-indigo-500"></i>
+                                    Performance Analysis (2025)
+                                </h3>
+                                <div className="text-sm text-gray-500">
+                                    Comparing <span className="text-blue-500 font-bold">Actual</span> vs <span className="text-red-500 font-bold">Predicted</span>
+                                </div>
+                            </div>
+                            <div className="h-[450px] w-full">
+                                <canvas ref={chartRef}></canvas>
+                            </div>
+                        </div>
+
+                        {/* Table Preview */}
+                        <div className="glass-panel overflow-hidden">
+                            <div className="px-6 py-4 border-b border-gray-100 bg-gray-50">
+                                <h3 className="font-bold text-gray-700">Detailed Forecast Log</h3>
+                            </div>
+                            <div className="max-h-[400px] overflow-y-auto custom-scroll">
+                                <table className="w-full text-sm text-left">
+                                    <thead className="text-xs text-gray-500 uppercase bg-gray-50 sticky top-0">
+                                        <tr>
+                                            <th className="px-6 py-3">Date</th>
+                                            <th className="px-6 py-3">Line</th>
+                                            <th className="px-6 py-3">Tier</th>
+                                            <th className="px-6 py-3 text-right">Actual</th>
+                                            <th className="px-6 py-3 text-right">Predicted</th>
+                                            <th className="px-6 py-3 text-right">Error</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {data.predictions
+                                            .filter(d => d.model === selectedModel && (selectedTier === "ALL" || d.tier === selectedTier) && (selectedLine === "ALL" || d.line === selectedLine))
+                                            .slice(0, 50).map((d, i) => (
+                                                <tr key={i} className="bg-white border-b hover:bg-gray-50">
+                                                    <td className="px-6 py-4 font-mono text-gray-600">{d.date}</td>
+                                                    <td className="px-6 py-4 font-bold text-gray-700">{d.line}</td>
+                                                    <td className="px-6 py-4">
+                                                        <span className={`px-2 py-1 rounded text-xs text-white ${d.tier === 'HIGH' ? 'bg-green-500' : d.tier === 'MEDIUM' ? 'bg-blue-500' : 'bg-yellow-500'}`}>
+                                                            {d.tier}
+                                                        </span>
+                                                    </td>
+                                                    <td className="px-6 py-4 text-right text-blue-600">{d.actual.toLocaleString()}</td>
+                                                    <td className="px-6 py-4 text-right text-red-500">{d.pred ? parseInt(d.pred).toLocaleString() : '-'}</td>
+                                                    <td className="px-6 py-4 text-right text-gray-400">
+                                                        {d.pred ? (Math.abs(d.actual - d.pred)).toLocaleString() : '-'}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <footer className="text-center text-gray-400 text-xs mt-8">
+                        Generated by Antigravity AI Link • Base Model: LightGBM
+                    </footer>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+
+</html>
